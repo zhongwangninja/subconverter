@@ -1129,6 +1129,10 @@ custom_proxy_group=节点选择`select`(^(?!.*(美国|日本)).*)
 
     > 跳过失败的链接，继续转换而不是直接返回错误
 
+15. **max_concurrent_subscription_fetches**
+
+    > 单个转换请求内并发拉取订阅 URL 的最大线程数，默认 16，0 或负数按 1 处理
+
 </details>
 
 ### 外部配置

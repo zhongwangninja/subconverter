@@ -542,6 +542,8 @@ void readYAMLConf(YAML::Node &node)
         }
         node["advanced"]["max_pending_connections"] >> global.maxPendingConns;
         node["advanced"]["max_concurrent_threads"] >> global.maxConcurThreads;
+        if(node["advanced"]["max_concurrent_subscription_fetches"].IsDefined())
+            node["advanced"]["max_concurrent_subscription_fetches"] >> global.maxConcurrentSubscriptionFetches;
         node["advanced"]["max_allowed_rulesets"] >> global.maxAllowedRulesets;
         node["advanced"]["max_allowed_rules"] >> global.maxAllowedRules;
         node["advanced"]["max_allowed_download_size"] >> global.maxAllowedDownloadSize;
@@ -728,6 +730,7 @@ void readTOMLConf(toml::value &root)
                   "print_debug_info", global.printDbgInfo,
                   "max_pending_connections", global.maxPendingConns,
                   "max_concurrent_threads", global.maxConcurThreads,
+                  "max_concurrent_subscription_fetches", global.maxConcurrentSubscriptionFetches,
                   "max_allowed_rulesets", global.maxAllowedRulesets,
                   "max_allowed_rules", global.maxAllowedRules,
                   "max_allowed_download_size", global.maxAllowedDownloadSize,
@@ -1045,6 +1048,7 @@ void readConf()
     }
     ini.get_int_if_exist("max_pending_connections", global.maxPendingConns);
     ini.get_int_if_exist("max_concurrent_threads", global.maxConcurThreads);
+    ini.get_int_if_exist("max_concurrent_subscription_fetches", global.maxConcurrentSubscriptionFetches);
     ini.get_number_if_exist("max_allowed_rulesets", global.maxAllowedRulesets);
     ini.get_number_if_exist("max_allowed_rules", global.maxAllowedRules);
     ini.get_number_if_exist("max_allowed_download_size", global.maxAllowedDownloadSize);

@@ -1,7 +1,11 @@
 #include <string>
 #include <vector>
+#include <map>
 #include <iostream>
 #include <algorithm>
+#include <atomic>
+#include <mutex>
+#include <thread>
 
 #include "handler/settings.h"
 #include "handler/webget.h"
@@ -34,18 +38,13 @@ void copyNodes(std::vector<Proxy> &source, std::vector<Proxy> &dest)
 
 int addNodes(std::string link, std::vector<Proxy> &allNodes, int groupID, parse_settings &parse_set)
 {
-    std::string &proxy = *parse_set.proxy, &subInfo = *parse_set.sub_info;
-    string_array &exclude_remarks = *parse_set.exclude_remarks;
-    string_array &include_remarks = *parse_set.include_remarks;
-    RegexMatchConfigs &stream_rules = *parse_set.stream_rules;
-    RegexMatchConfigs &time_rules = *parse_set.time_rules;
-    string_icase_map *request_headers = parse_set.request_header;
-    bool &authorized = parse_set.authorized;
+    return addNodesPrepared(prepareNodeLink(std::move(link), parse_set), allNodes, groupID, parse_set);
+}
 
-    ConfType linkType = ConfType::Unknow;
-    std::vector<Proxy> nodes;
-    Proxy node;
-    std::string strSub, extra_headers, custom_group;
+prepared_node_link prepareNodeLink(std::string link, const parse_settings &parse_set)
+{
+    bool authorized = parse_set.authorized;
+    prepared_node_link prepared;
 
     // TODO: replace with startsWith if appropriate
     link = replaceAllDistinct(link, "\"", "");
@@ -111,12 +110,40 @@ int addNodes(std::string link, std::vector<Proxy> &allNodes, int groupID, parse_
         string_size pos = link.find(",");
         if(pos != link.npos)
         {
-            custom_group = link.substr(4, pos - 4);
+            prepared.custom_group = link.substr(4, pos - 4);
             link.erase(0, pos + 1);
         }
     }
 
     if(link == "nullnode")
+    {
+        prepared.is_nullnode = true;
+        prepared.link = std::move(link);
+        return prepared;
+    }
+
+    prepared.link = std::move(link);
+    return prepared;
+}
+
+int addNodesPrepared(const prepared_node_link &prepared, std::vector<Proxy> &allNodes, int groupID, parse_settings &parse_set)
+{
+    std::string link = prepared.link;
+    const std::string &custom_group = prepared.custom_group;
+    std::string &proxy = *parse_set.proxy, &subInfo = *parse_set.sub_info;
+    string_array &exclude_remarks = *parse_set.exclude_remarks;
+    string_array &include_remarks = *parse_set.include_remarks;
+    RegexMatchConfigs &stream_rules = *parse_set.stream_rules;
+    RegexMatchConfigs &time_rules = *parse_set.time_rules;
+    string_icase_map *request_headers = parse_set.request_header;
+    bool &authorized = parse_set.authorized;
+
+    ConfType linkType = ConfType::Unknow;
+    std::vector<Proxy> nodes;
+    Proxy node;
+    std::string strSub, extra_headers;
+
+    if(prepared.is_nullnode)
     {
         node.GroupId = 0;
         writeLog(0, "Adding node placeholder...");
@@ -142,21 +169,19 @@ int addNodes(std::string link, std::vector<Proxy> &allNodes, int groupID, parse_
         writeLog(LOG_TYPE_INFO, "Downloading subscription data...");
         if(startsWith(link, "surge:///install-config")) //surge config link
             link = urlDecode(getUrlArg(link, "url"));
-        strSub = webGet(link, proxy, global.cacheSubscription, &extra_headers, request_headers);
-        /*
-        if(strSub.size() == 0)
+        if(parse_set.prefetched_subscriptions)
         {
-            //try to get it again with system proxy
-            writeLog(LOG_TYPE_WARN, "Cannot download subscription directly. Using system proxy.");
-            strProxy = getSystemProxy();
-            if(strProxy != "")
+            auto iter = parse_set.prefetched_subscriptions->find(link);
+            if(iter != parse_set.prefetched_subscriptions->end())
             {
-                strSub = webGet(link, strProxy);
+                strSub = iter->second.content;
+                extra_headers = iter->second.headers;
             }
             else
-                writeLog(LOG_TYPE_WARN, "No system proxy is set. Skipping.");
+                writeLog(0, "Cannot download subscription data.", LOG_LEVEL_ERROR);
         }
-        */
+        else
+            strSub = webGet(link, proxy, global.cacheSubscription, &extra_headers, request_headers);
         if(!strSub.empty())
         {
             writeLog(LOG_TYPE_INFO, "Parsing subscription data...");
@@ -228,6 +253,127 @@ int addNodes(std::string link, std::vector<Proxy> &allNodes, int groupID, parse_
         allNodes.emplace_back(std::move(node));
     }
     return 0;
+}
+
+void collectSubscriptionFetchJobs(const prepared_node_link &prepared, const parse_settings &parse_set, std::vector<subscription_fetch_job> &jobs)
+{
+    if(prepared.is_nullnode)
+        return;
+
+    std::string link = prepared.link;
+    ConfType linkType = ConfType::Unknow;
+    if(startsWith(link, "https://t.me/socks") || startsWith(link, "tg://socks"))
+        linkType = ConfType::SOCKS;
+    else if(startsWith(link, "https://t.me/http") || startsWith(link, "tg://http"))
+        linkType = ConfType::HTTP;
+    else if(isLink(link) || startsWith(link, "surge:///install-config"))
+        linkType = ConfType::SUB;
+    else if(startsWith(link, "Netch://"))
+        linkType = ConfType::Netch;
+    else if(fileExist(link))
+        linkType = ConfType::Local;
+
+    if(linkType != ConfType::SUB)
+        return;
+
+    if(startsWith(link, "surge:///install-config")) //surge config link
+        link = urlDecode(getUrlArg(link, "url"));
+    if(link.empty())
+        return;
+
+    subscription_fetch_job job;
+    job.url = link;
+    if(parse_set.request_header)
+        job.request_header = *parse_set.request_header;
+    jobs.emplace_back(std::move(job));
+}
+
+std::map<std::string, fetched_subscription> fetchSubscriptionsConcurrently(const std::vector<subscription_fetch_job> &jobs, const std::string &proxy)
+{
+    std::map<std::string, fetched_subscription> results;
+    std::vector<subscription_fetch_job> unique_jobs;
+    for(const auto &job : jobs)
+    {
+        if(std::any_of(unique_jobs.begin(), unique_jobs.end(), [&job](const subscription_fetch_job &x){ return x.url == job.url; }))
+            continue;
+        unique_jobs.emplace_back(job);
+    }
+
+    const unsigned int cache_ttl = global.cacheSubscription;
+    const size_t worker_limit = static_cast<size_t>(std::max(1, global.maxConcurrentSubscriptionFetches));
+
+    if(unique_jobs.size() <= 1)
+    {
+        for(const auto &job : unique_jobs)
+        {
+            fetched_subscription result;
+            try
+            {
+                result.content = webGet(job.url, proxy, cache_ttl, &result.headers, &job.request_header);
+            }
+            catch(const std::exception &e)
+            {
+                writeLog(0, std::string("Failed to fetch subscription '") + job.url + "': " + e.what(), LOG_LEVEL_ERROR);
+            }
+            catch(...)
+            {
+                writeLog(0, "Failed to fetch subscription '" + job.url + "': unknown error", LOG_LEVEL_ERROR);
+            }
+            results.emplace(job.url, std::move(result));
+        }
+        return results;
+    }
+
+    size_t worker_count = std::min(unique_jobs.size(), worker_limit);
+    std::atomic<size_t> next_index{0};
+    std::mutex results_mutex;
+
+    auto run_job = [&](const subscription_fetch_job &job)
+    {
+        fetched_subscription result;
+        try
+        {
+            result.content = webGet(job.url, proxy, cache_ttl, &result.headers, &job.request_header);
+            std::lock_guard<std::mutex> guard(results_mutex);
+            results.emplace(job.url, std::move(result));
+        }
+        catch(const std::exception &e)
+        {
+            writeLog(0, std::string("Failed to fetch subscription '") + job.url + "': " + e.what(), LOG_LEVEL_ERROR);
+        }
+        catch(...)
+        {
+            writeLog(0, "Failed to fetch subscription '" + job.url + "': unknown error", LOG_LEVEL_ERROR);
+        }
+    };
+    auto worker_fn = [&]()
+    {
+        while(true)
+        {
+            size_t index = next_index.fetch_add(1);
+            if(index >= unique_jobs.size())
+                break;
+            run_job(unique_jobs[index]);
+        }
+    };
+
+    //the calling thread acts as one of the workers, so total concurrency equals worker_count
+    std::vector<std::thread> workers;
+    workers.reserve(worker_count > 0 ? worker_count - 1 : 0);
+    try
+    {
+        for(size_t i = 1; i < worker_count; i++)
+            workers.emplace_back(worker_fn);
+    }
+    catch(const std::exception &e)
+    {
+        writeLog(0, std::string("Failed to create subscription fetch worker thread: ") + e.what(), LOG_LEVEL_WARNING);
+    }
+    //also process remaining jobs on the current thread if thread creation failed
+    worker_fn();
+    for(auto &worker : workers)
+        worker.join();
+    return results;
 }
 
 bool chkIgnore(const Proxy &node, string_array &exclude_remarks, string_array &include_remarks)

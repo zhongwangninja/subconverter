@@ -4,6 +4,7 @@
 //#include <mutex>
 #include <thread>
 #include <atomic>
+#include <mutex>
 
 #include <curl/curl.h>
 
@@ -40,12 +41,8 @@ struct curl_progress_data
 
 static inline void curl_init()
 {
-    static bool init = false;
-    if(!init)
-    {
-        curl_global_init(CURL_GLOBAL_ALL);
-        init = true;
-    }
+    static std::once_flag init_flag;
+    std::call_once(init_flag, [](){ curl_global_init(CURL_GLOBAL_ALL); });
 }
 
 static int writer(char *data, size_t size, size_t nmemb, std::string *writerData)
@@ -297,7 +294,7 @@ std::string buildSocks5ProxyString(const std::string &addr, int port, const std:
     return proxystr;
 }
 
-std::string webGet(const std::string &url, const std::string &proxy, unsigned int cache_ttl, std::string *response_headers, string_icase_map *request_headers)
+std::string webGet(const std::string &url, const std::string &proxy, unsigned int cache_ttl, std::string *response_headers, const string_icase_map *request_headers)
 {
     int return_code = 0;
     std::string content;

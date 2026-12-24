@@ -570,6 +570,9 @@ std::string subconverter(RESPONSE_CALLBACK_ARGS) {
     parse_set.js_runtime = ext.js_runtime;
     parse_set.js_context = ext.js_context;
 
+    std::vector<prepared_node_link> insert_links, node_links;
+    std::vector<subscription_fetch_job> fetch_jobs;
+
     if (!global.insertUrls.empty() && argEnableInsert) {
         groupID = -1;
         urls = split(global.insertUrls, "|");
@@ -577,14 +580,9 @@ std::string subconverter(RESPONSE_CALLBACK_ARGS) {
         for (std::string &x: urls) {
             x = regTrim(x);
             writeLog(0, "Fetching node data from url '" + x + "'.", LOG_LEVEL_INFO);
-            if (addNodes(x, insert_nodes, groupID, parse_set) == -1) {
-                if (global.skipFailedLinks)
-                    writeLog(0, "The following link doesn't contain any valid node info: " + x, LOG_LEVEL_WARNING);
-                else {
-                    *status_code = 400;
-                    return "The following link doesn't contain any valid node info: " + x;
-                }
-            }
+            prepared_node_link prepared = prepareNodeLink(x, parse_set);
+            collectSubscriptionFetchJobs(prepared, parse_set, fetch_jobs);
+            insert_links.emplace_back(std::move(prepared));
             groupID--;
         }
     }
@@ -595,12 +593,38 @@ std::string subconverter(RESPONSE_CALLBACK_ARGS) {
         x = regTrim(x);
         //std::cerr<<"Fetching node data from url '"<<x<<"'."<<std::endl;
         writeLog(0, "Fetching node data from url '" + x + "'.", LOG_LEVEL_INFO);
-        if (addNodes(x, nodes, groupID, parse_set) == -1) {
+        prepared_node_link prepared = prepareNodeLink(x, parse_set);
+        collectSubscriptionFetchJobs(prepared, parse_set, fetch_jobs);
+        node_links.emplace_back(std::move(prepared));
+        groupID++;
+    }
+
+    std::map<std::string, fetched_subscription> fetched_subscriptions;
+    if (!fetch_jobs.empty()) {
+        fetched_subscriptions = fetchSubscriptionsConcurrently(fetch_jobs, proxy);
+    }
+    parse_set.prefetched_subscriptions = &fetched_subscriptions;
+
+    groupID = -1;
+    for (const prepared_node_link &prepared: insert_links) {
+        if (addNodesPrepared(prepared, insert_nodes, groupID, parse_set) == -1) {
             if (global.skipFailedLinks)
-                writeLog(0, "The following link doesn't contain any valid node info: " + x, LOG_LEVEL_WARNING);
+                writeLog(0, "The following link doesn't contain any valid node info: " + prepared.link, LOG_LEVEL_WARNING);
             else {
                 *status_code = 400;
-                return "The following link doesn't contain any valid node info: " + x;
+                return "The following link doesn't contain any valid node info: " + prepared.link;
+            }
+        }
+        groupID--;
+    }
+    groupID = 0;
+    for (const prepared_node_link &prepared: node_links) {
+        if (addNodesPrepared(prepared, nodes, groupID, parse_set) == -1) {
+            if (global.skipFailedLinks)
+                writeLog(0, "The following link doesn't contain any valid node info: " + prepared.link, LOG_LEVEL_WARNING);
+            else {
+                *status_code = 400;
+                return "The following link doesn't contain any valid node info: " + prepared.link;
             }
         }
         groupID++;
@@ -1029,15 +1053,26 @@ std::string surgeConfToClash(RESPONSE_CALLBACK_ARGS) {
     parse_set.request_header = &request.headers;
     parse_set.sub_info = &subInfo;
     parse_set.authorized = !global.APIMode;
+    std::vector<prepared_node_link> prepared_links;
+    std::vector<subscription_fetch_job> fetch_jobs;
     for (std::string &x: links) {
         //std::cerr<<"Fetching node data from url '"<<x<<"'."<<std::endl;
         writeLog(0, "Fetching node data from url '" + x + "'.", LOG_LEVEL_INFO);
-        if (addNodes(x, nodes, 0, parse_set) == -1) {
+        prepared_node_link prepared = prepareNodeLink(x, parse_set);
+        collectSubscriptionFetchJobs(prepared, parse_set, fetch_jobs);
+        prepared_links.emplace_back(std::move(prepared));
+    }
+    std::map<std::string, fetched_subscription> fetched_subscriptions;
+    if (!fetch_jobs.empty())
+        fetched_subscriptions = fetchSubscriptionsConcurrently(fetch_jobs, proxy);
+    parse_set.prefetched_subscriptions = &fetched_subscriptions;
+    for (const prepared_node_link &prepared: prepared_links) {
+        if (addNodesPrepared(prepared, nodes, 0, parse_set) == -1) {
             if (global.skipFailedLinks)
-                writeLog(0, "The following link doesn't contain any valid node info: " + x, LOG_LEVEL_WARNING);
+                writeLog(0, "The following link doesn't contain any valid node info: " + prepared.link, LOG_LEVEL_WARNING);
             else {
                 *status_code = 400;
-                return "The following link doesn't contain any valid node info: " + x;
+                return "The following link doesn't contain any valid node info: " + prepared.link;
             }
         }
     }
